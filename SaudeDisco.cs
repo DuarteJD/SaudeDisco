@@ -1136,7 +1136,7 @@ static class Programa
             foreach (var d in l)
             {
                 Avaliador.Avaliar(d, Historico.Base(pasta, d, agora));
-                Historico.Gravar(pasta, d, agora);
+                if (!simular) Historico.Gravar(pasta, d, agora);      // disco ficticio nao entra nas estatisticas
                 if (d.Sit == Situacao.NaoLido) naoLido = true;
                 if (d.Sit == Situacao.Atencao) pior = Math.Max(pior, 1);
                 if (d.Sit == Situacao.Ruim) pior = 2;
@@ -1153,10 +1153,10 @@ static class Programa
             File.WriteAllText(html, Saida.Html(l, geral, agora, simular), new UTF8Encoding(true));
             if (soVirtual) ApagarTxtDaqui(txt);
             else Gravar(txt, Saida.Txt(l, agora));
-            if (!remota) Gravar(Path.Combine(pasta, "espaco-disco.txt"), Saida.TxtEspaco(l, agora));
+            if (!remota || simular) Gravar(Path.Combine(pasta, "espaco-disco.txt"), Saida.TxtEspaco(l, agora));
             Console.WriteLine("Relatório: " + html);
             Console.WriteLine(soVirtual ? "Só há disco virtual: o saude-disco.txt não foi gravado." : "Arquivo de integração: " + txt);
-            Console.WriteLine(remota ? "Pasta de outro computador: o espaço em disco não foi gravado." : "Espaço em disco: " + Path.Combine(pasta, "espaco-disco.txt"));
+            Console.WriteLine(remota && !simular ? "Pasta de outro computador: o espaço em disco não foi gravado." : "Espaço em disco: " + Path.Combine(pasta, "espaco-disco.txt"));
             if (abrir) Process.Start(new ProcessStartInfo(html) { UseShellExecute = true });
             return pior > 0 ? pior : soVirtual ? 4 : naoLido ? 3 : 0;
         }

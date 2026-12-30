@@ -33,7 +33,9 @@ Abrir o `SaudeDisco.exe` (duplo clique) e aceitar o pedido de administrador.
 - Pasta em outro computador: aparece o campo da senha do Windows (a senha, não o PIN). Ela vai direto
   para o Agendador do Windows; o programa não a grava.
 - Aviso "OUTRA VERSÃO": o .exe aberto é diferente do que está agendado. Marcar uma das opções Configurar e executar.
-- As demonstrações gravam em `%TEMP%\SaudeDisco-demonstracao`, nunca na pasta de integração.
+- A demonstração pergunta onde salvar. **Não**: em `%TEMP%\SaudeDisco-demonstracao`. **Sim**: na pasta
+  configurada, para testar a integração; os dados fictícios substituem os arquivos reais até a próxima
+  leitura e podem gerar avisos nos outros sistemas. Eles não entram no histórico nem nas estatísticas.
 
 ## Estatísticas
 Aba com gráficos feitos a partir da pasta `historico`:

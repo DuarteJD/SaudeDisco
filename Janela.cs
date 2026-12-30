@@ -211,7 +211,15 @@ class Janela : Form
     {
         bool agendar = Agendar, remover = ckRemover.Checked, ler = ckLer.Checked, demo = ckDemo.Checked, demoVirtual = ckDemoVirtual.Checked, abrir = ckAbrir.Checked;
         string pasta = "", senha = null, cada = ckSemana.Checked ? "semana" : ckDia.Checked ? "dia" : "hora";
-        if (agendar || ler) { pasta = PastaConferida(); if (pasta == null) return; }
+        bool demoReal = false;
+        if (demo || demoVirtual)
+        {
+            var r = MessageBox.Show(this, "Salvar os arquivos da demonstração na pasta configurada?\r\n\r\nATENÇÃO: os dados são FICTÍCIOS, com disco ruim e unidade quase cheia. Eles substituem os arquivos reais, e os sistemas que leem essa pasta podem avisar os usuários. Para voltar ao normal, execute \"Ler os discos agora\".\r\n\r\nSim = salvar na pasta configurada\r\nNão = salvar só na pasta temporária",
+                "SaudeDisco", MessageBoxButtons.YesNoCancel, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2);
+            if (r == DialogResult.Cancel) return;
+            demoReal = r == DialogResult.Yes;
+        }
+        if (agendar || ler || demoReal) { pasta = PastaConferida(); if (pasta == null) return; }
         if (agendar && Remota(pasta))
         {
             senha = txSenha.Text;
@@ -233,12 +241,12 @@ class Janela : Form
             if (ler) { Console.WriteLine("== Lendo os discos"); lido = Programa.Ler(pasta, false, false, abrir); }
             if (demo || demoVirtual)
             {
-                // pasta propria: disco ficticio na pasta de integracao geraria aviso falso nos outros sistemas
-                Console.WriteLine("== Demonstração (não salva na pasta de integração)");
-                int d = Programa.Ler(Path.Combine(Path.GetTempPath(), "SaudeDisco-demonstracao"), true, demoVirtual, abrir);
+                // sem confirmacao vai para pasta propria: disco ficticio na de integracao gera aviso falso nos outros sistemas
+                Console.WriteLine(demoReal ? "== Demonstração: dados FICTÍCIOS na pasta configurada" : "== Demonstração (não salva na pasta configurada)");
+                int d = Programa.Ler(demoReal ? pasta : Path.Combine(Path.GetTempPath(), "SaudeDisco-demonstracao"), true, demoVirtual, abrir);
                 if (d == 9) cfg = 9;
             }
-            BeginInvoke((MethodInvoker)delegate { Terminar(cfg, lido, agendar, remover); });
+            BeginInvoke((MethodInvoker)delegate { Terminar(cfg, lido, agendar, remover, demoReal); });
         });
         t.IsBackground = true; t.SetApartmentState(ApartmentState.STA); t.Start();
     }
@@ -249,7 +257,7 @@ class Janela : Form
         gpPasta.Enabled = gpFazer.Enabled = btExecutar.Enabled = btRelatorio.Enabled = btAbrirPasta.Enabled = btFechar.Enabled = !sim;
     }
 
-    void Terminar(int cfg, int lido, bool agendar, bool remover)
+    void Terminar(int cfg, int lido, bool agendar, bool remover, bool demoReal)
     {
         Ocupar(false);
         MostrarSituacao();
@@ -261,6 +269,7 @@ class Janela : Form
             s += (s == "" ? "" : " ") + (lido == 0 ? "Discos em bom estado." : lido == 1 ? "Há disco que pede ATENÇÃO." : lido == 2 ? "Há disco RUIM ou unidade quase sem espaço." : lido == 3 ? "Algum disco NÃO foi lido." : "Só há disco virtual: foi gravado o espaço.");
             if (cfg != 9) lbFim.ForeColor = lido == 2 ? Vermelho : lido == 1 || lido == 3 ? Laranja : Verde;
         }
+        if (demoReal && cfg != 9 && lido != 9) { s = "Dados FICTÍCIOS na pasta configurada. Depois do teste, leia os discos."; lbFim.ForeColor = Laranja; }
         lbFim.Text = s;
         if (cfg != 9) { ckHora.Checked = ckDia.Checked = ckSemana.Checked = ckRemover.Checked = false; txSenha.Clear(); }
         Ajustar();
