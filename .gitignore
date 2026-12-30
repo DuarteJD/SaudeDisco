@@ -1,0 +1,13 @@
+# programa compilado (publicar em Releases)
+*.exe
+
+# leituras: tem o numero de serie dos discos e o nome do computador
+historico/
+SaudeDisco/
+saude-disco*.html
+saude-disco*.txt
+espaco-disco.txt
+
+# copias de seguranca
+*.antes-*
+*.bak
