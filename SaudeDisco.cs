@@ -1,7 +1,7 @@
 ﻿// SaudeDisco - le a saude dos discos direto do hardware (SMART / NVMe), sem software de terceiros.
 // Compila com o csc.exe que vem no Windows (.NET Framework 4, C# 5): ver compilar.cmd.
 // SOMENTE LEITURA: os unicos comandos enviados ao disco sao IDENTIFY (EC), SMART READ DATA (B0/D0),
-// SMART READ THRESHOLDS (B0/D1) e o log de saude do NVMe (02h).
+// SMART READ THRESHOLDS (B0/D1) e o log de saude do NVMe (02h). Na controladora RAID, so consultas (classe Lsi).
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -10,6 +10,7 @@ using System.IO;
 using System.Net;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Threading;
 using Microsoft.Win32.SafeHandles;
 
 enum Situacao { Ok = 0, NaoLido = 1, Atencao = 2, Ruim = 3, Virtual = 4 }
@@ -32,7 +33,8 @@ class Disco
 {
     public int Numero = -1;               // -1 = disco atras do RAID, sem PhysicalDrive proprio
     public string Modelo = "", Serie = "", Firmware = "", Letras = "", Ligacao = "", Caminho = "";
-    public int BusType;
+    public int BusType, PortaScsi = -1, Baia = -1;
+    public bool Volume;                   // volume RAID cujos discos fisicos foram lidos pela controladora
     public long Bytes;
     public bool Ssd, Nvme, Lido;
     public int Temp = -1, Vida = -1, Reserva = -1;
@@ -52,6 +54,10 @@ static class Win
     static extern SafeFileHandle CreateFile(string n, uint acesso, uint comp, IntPtr s, uint disp, uint f, IntPtr t);
     [DllImport("kernel32.dll", SetLastError = true)]
     static extern bool DeviceIoControl(SafeFileHandle h, uint c, byte[] i, int il, byte[] o, int ol, out int r, IntPtr v);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool CancelIoEx(SafeFileHandle h, IntPtr o);
+    public static void Cancelar(SafeFileHandle h) { CancelIoEx(h, IntPtr.Zero); }
 
     public const uint RW = 0xC0000000;
     public static SafeFileHandle Abrir(string nome, uint acesso, out int erro)
@@ -103,8 +109,9 @@ static class Leitor
         }
         foreach (var d in lista) if (!Virtual.Marcar(d)) Ler(d);
         Csmi(lista, geral);
+        MegaRaid(lista, geral);
         foreach (var d in lista)
-            if (!d.Lido && d.Sit != Situacao.Virtual) Avaliador.MarcarNaoLido(d);
+            if (!d.Lido && !d.Volume && d.Sit != Situacao.Virtual) Avaliador.MarcarNaoLido(d);
         return lista;
     }
 
@@ -172,6 +179,8 @@ static class Leitor
         }
         var g = new byte[256];
         if (Win.Ioctl(h, 0x700A0, null, g, out ret, out e)) d.Bytes = BitConverter.ToInt64(g, 24);
+        var s = new byte[8];
+        if (Win.Ioctl(h, 0x41018, null, s, out ret, out e)) d.PortaScsi = s[4];    // GET_ADDRESS
     }
 
     static void Ler(Disco d)
@@ -244,7 +253,7 @@ static class Leitor
     }
 
     // ---------------- ATA ----------------
-    static bool LerAta(Disco d, string nome, CmdAta cmd)
+    public static bool LerAta(Disco d, string nome, CmdAta cmd)
     {
         string er;
         var id = cmd(0xEC, 0, out er);
@@ -367,6 +376,28 @@ static class Leitor
         }
     }
 
+    // So nas portas com volume RAID/SAS/SCSI que ainda nao foi lido: nos outros computadores nada e enviado.
+    static void MegaRaid(List<Disco> lista, List<string> geral)
+    {
+        var portas = new List<int>();
+        foreach (var d in lista)
+            if (!d.Lido && d.Sit != Situacao.Virtual && d.PortaScsi >= 0 && (d.BusType == 8 || d.BusType == 10 || d.BusType == 1) && !portas.Contains(d.PortaScsi)) portas.Add(d.PortaScsi);
+        foreach (int p in portas)
+        {
+            int e;
+            using (var h = Win.Abrir(@"\\.\Scsi" + p + ":", Win.RW, out e))
+            {
+                if (h.IsInvalid) { geral.Add("Porta Scsi" + p + ": MegaRAID/PERC, abrir, erro " + e); continue; }
+                Lsi.Ler(Lsi.ComPrazo(delegate(byte[] b, out int ret, out string er)
+                {
+                    var o = new byte[b.Length]; int k;
+                    if (!Win.Ioctl(h, 0x4D008, b, o, out ret, out k)) { er = "erro " + k; return null; }
+                    er = ""; return o;
+                }, Lsi.PrazoPrograma, delegate { Win.Cancelar(h); }), p, lista, geral);
+            }
+        }
+    }
+
     static byte[] CsmiAta(SafeFileHandle h, byte phy, byte porta, byte[] sas, byte c, byte f, out string er)
     {
         const int dados = 28 + 44 + 92;
@@ -382,6 +413,194 @@ static class Leitor
         if (rc != 0) { er = "recusado pelo driver (" + rc + ")"; return null; }
         if (o[72] != 0) { er = "conexao recusada (" + o[72] + ")"; return null; }
         er = ""; return Buf.Parte(o, dados, 512);
+    }
+}
+
+// RAID de servidor com chip LSI/Broadcom MegaRAID (Dell PERC, Lenovo, Intel): o driver da controladora repassa consultas
+// aos discos fisicos. Protocolo igual ao do CrystalDiskInfo; campos conforme o megaraid_sas.h do Linux.
+// So consulta: lista de discos, dados do disco, lista de volumes e os mesmos comandos ATA de leitura.
+static class Lsi
+{
+    public delegate byte[] Porta(byte[] pedido, out int ret, out string er);
+    const int Dados = 188;                                     // 28 do SRB_IO_CONTROL + quadro + sense
+    const int PrazoControladora = 10;                          // segundos, informado em cada pedido
+    public const int PrazoPrograma = 15000;                    // milissegundos, contado aqui caso a controladora ignore o dela
+
+    // Pedido em outra linha de execucao: sem resposta no prazo, desiste dele e nao manda mais nenhum a esta porta.
+    public static Porta ComPrazo(Porta p, int prazo, Action cancelar)
+    {
+        bool parada = false;
+        return delegate(byte[] b, out int ret, out string er)
+        {
+            ret = 0;
+            if (parada) { er = "a controladora ficou sem resposta por " + prazo / 1000 + " segundos, pedidos interrompidos"; return null; }
+            byte[] o = null; int n = 0; string m = "";
+            var t = new Thread(delegate()
+            {
+                int n1; string m1; byte[] o1;
+                try { o1 = p(b, out n1, out m1); } catch (Exception ex) { o1 = null; n1 = 0; m1 = ex.Message; }
+                o = o1; n = n1; m = m1;
+            });
+            t.IsBackground = true;
+            t.Start();
+            if (!t.Join(prazo))
+            {
+                parada = true;
+                var c = new Thread(delegate() { cancelar(); });    // o cancelamento tambem pode ficar preso no driver
+                c.IsBackground = true; c.Start(); c.Join(2000);
+                er = "sem resposta em " + prazo / 1000 + " segundos, leitura interrompida"; return null;
+            }
+            ret = n; er = m; return o;
+        };
+    }
+
+    static byte[] Quadro(int n)
+    {
+        var b = new byte[Dados + 4096];
+        Buf.P32(b, 0, 28); Encoding.ASCII.GetBytes("LSILOGIC").CopyTo(b, 4); Buf.P32(b, 12, PrazoControladora); Buf.P32(b, 24, Dados + n);
+        Buf.P16(b, 46, PrazoControladora);
+        return b;
+    }
+    static byte[] Enviar(Porta p, byte[] b, int minimo, out string er)
+    {
+        int ret;
+        var o = p(b, out ret, out er);
+        if (o == null) return null;
+        if (ret < 28 + 40) { er = "resposta incompleta"; return null; }
+        if (o[30] != 0) { er = "recusado pela controladora (" + o[30].ToString("X2") + (o[31] != 0 && b[28] == 4 ? ", disco " + o[31].ToString("X2") : "") + ")"; return null; }
+        if (ret < Dados + minimo) { er = "resposta incompleta"; return null; }
+        er = ""; return Buf.Parte(o, Dados, Math.Min(ret, o.Length) - Dados);
+    }
+    // consulta a propria controladora
+    static byte[] Consulta(Porta p, int codigo, int disco, int n, int minimo, out string er)
+    {
+        byte[] r = null; er = "";
+        foreach (int sentido in new[] { 0, 0x10 })             // ha firmware que exige o sentido "leitura"
+        {
+            var b = Quadro(n);
+            b[28] = 5; Buf.P16(b, 44, sentido); Buf.P32(b, 48, n); Buf.P32(b, 52, codigo); Buf.P16(b, 56, disco);
+            r = Enviar(p, b, minimo, out er);
+            if (r != null) break;
+        }
+        return r;
+    }
+    // comando ATA de leitura para um disco fisico
+    static byte[] Ata(Porta p, int disco, byte c, byte f, out string er)
+    {
+        var b = Quadro(512);
+        b[28] = 4; b[30] = 0xFF; b[32] = (byte)disco; b[34] = 12; Buf.P16(b, 44, 0x10); Buf.P32(b, 48, 512);
+        const int x = 60;
+        b[x] = 0xA1; b[x + 1] = 0x08; b[x + 2] = 0x0E; b[x + 3] = f; b[x + 4] = 1;
+        if (c == 0xB0) { b[x + 6] = 0x4F; b[x + 7] = 0xC2; }
+        b[x + 9] = c;
+        var r = Enviar(p, b, 512, out er);
+        return r == null ? null : Buf.Parte(r, 0, 512);
+    }
+
+    public static void Ler(Porta p, int porta, List<Disco> lista, List<string> geral)
+    {
+        string er, nomeP = "Porta Scsi" + porta;
+        var l = Consulta(p, 0x02010000, 0, 1024, 8, out er);
+        if (l != null && BitConverter.ToInt32(l, 0) > 1024) l = Consulta(p, 0x02010000, 0, 4096, 8, out er);
+        if (l == null) { geral.Add(nomeP + ": sem MegaRAID/PERC (" + er + ")"); return; }
+        int n = Math.Max(0, Math.Min(BitConverter.ToInt32(l, 4), (l.Length - 8) / 24)), lidos = 0, discos = 0;
+        geral.Add(nomeP + ": MegaRAID/PERC ok, " + n + " dispositivos");
+        for (int i = 0; i < n; i++)
+        {
+            int x = 8 + i * 24, id = BitConverter.ToUInt16(l, x);
+            if (l[x + 6] != 0) continue;                       // gabinete, nao e disco
+            discos++;
+            var d = LerDisco(p, porta, id, l[x + 5]);
+            if (d.Lido) lidos++;
+            Disco igual = null;
+            foreach (var k in lista) if (d.Serie != "" && k.Serie == d.Serie) igual = k;
+            if (igual == null) lista.Add(d);
+            else if (!igual.Lido && d.Lido)
+            {
+                d.Numero = igual.Numero; d.Letras = igual.Letras; d.Unidades = igual.Unidades; d.BusType = igual.BusType;
+                d.Diag.InsertRange(0, igual.Diag);
+                lista[lista.IndexOf(igual)] = d;
+            }
+        }
+        if (discos == 0) return;
+
+        // volumes: a saude esta nos discos fisicos; aqui vale o estado do conjunto
+        int pior = -1;
+        var v = Consulta(p, 0x03010000, 0, 1032, 8, out er);
+        if (v == null) geral.Add(nomeP + ": estado do RAID, " + er);
+        else
+            for (int i = 0; i < Math.Min(BitConverter.ToInt32(v, 0), (v.Length - 8) / 16); i++)
+            {
+                int e = v[8 + i * 16 + 4];
+                geral.Add(nomeP + ": volume " + v[8 + i * 16] + ", " + (e == 3 ? "ótimo" : e == 2 ? "degradado" : e == 1 ? "parcialmente degradado" : e == 0 ? "fora do ar" : "estado " + e));
+                if (e <= 3 && (pior < 0 || e < pior)) pior = e;
+            }
+        foreach (var d in lista)
+        {
+            if (d.Lido || d.Numero < 0 || d.PortaScsi != porta || d.Volume) continue;
+            if (pior >= 0 && pior < 3)
+            {
+                d.Volume = true;
+                d.Nota(Situacao.Ruim, pior == 0 ? "RAID FORA DO AR: há disco com falha ou ausente." : "RAID DEGRADADO: há disco com falha, ausente ou em reconstrução. Confira os discos físicos e o backup.");
+            }
+            else if (lidos == discos)
+            {
+                d.Volume = true;
+                d.Msg.Add("Volume RAID" + (pior == 3 ? " em estado ótimo" : " (estado do conjunto não informado)") + (discos == 1
+                    ? ", com um disco físico só, mostrado à parte. Sem espelhamento: se ele falhar, os dados deste volume se perdem."
+                    : ". A saúde está nos " + discos + " discos físicos, mostrados à parte."));
+            }
+        }
+    }
+
+    static string Ascii(byte[] b, int o, int n)
+    {
+        var s = new StringBuilder();
+        for (int i = o; i < o + n; i++) s.Append(b[i] >= 32 && b[i] < 127 ? (char)b[i] : ' ');
+        return s.ToString().Trim();
+    }
+
+    static Disco LerDisco(Porta p, int porta, int id, int baia)
+    {
+        string er, nome = "RAID MegaRAID/PERC (Scsi" + porta + ", disco " + id + ", baia " + baia + ")";
+        var d = new Disco { Ligacao = "RAID", BusType = 8, Baia = baia, Modelo = "Disco da baia " + baia };
+        bool sata = true;
+        var i = Consulta(p, 0x02020000, id, 512, 512, out er);
+        if (i == null || BitConverter.ToUInt16(i, 0) != id) { d.Diag.Add(nome + ": dados da controladora, " + (i == null ? er : "resposta de outro disco")); i = null; }
+        else
+        {
+            d.Diag.Add(nome + ": dados da controladora lidos");
+            string marca = Ascii(i, 4 + 8, 8);
+            sata = marca == "ATA";                             // disco SAS nao recebe comando ATA
+            d.Modelo = ((sata ? "" : marca + " ") + Ascii(i, 4 + 16, 16)).Trim();
+            d.Firmware = Ascii(i, 4 + 32, 4);
+            d.Serie = Ascii(i, 4 + 36, 20);
+            d.Ssd = i[370] == 1;
+            long blocos = BitConverter.ToInt64(i, 232);
+            int bloco = BitConverter.ToUInt16(i, 404);
+            if (blocos > 0 && blocos < 1L << 42) d.Bytes = blocos * (bloco == 4096 ? 4096 : 512);
+        }
+        if (id > 255) d.Diag.Add(nome + ": número acima de 255, SMART não consultado");
+        else if (sata) Leitor.LerAta(d, nome, delegate(byte c, byte f, out string e) { return Ata(p, id, c, f, out e); });
+        else d.Diag.Add(nome + ": disco SAS, sem atributos SMART");
+        if (i == null) return d;
+
+        if (!d.Lido)
+        {
+            d.Lido = true; d.Caminho = nome;
+            d.Msg.Add("Lidos só os indicadores da controladora: estado, erros de mídia e aviso de falha.");
+        }
+        if (d.Temp < 0 && i[402] > 0 && i[402] < 120) d.Temp = i[402];
+        d.Midia = BitConverter.ToUInt32(i, 168);
+        long avisos = BitConverter.ToUInt32(i, 176);
+        int estado = BitConverter.ToUInt16(i, 184);
+        d.Diag.Add(nome + ": estado " + estado.ToString("X2") + ", erros de mídia " + d.Midia + ", outros erros " + BitConverter.ToUInt32(i, 172) + ", avisos de falha " + avisos);
+        string onde = " (baia " + baia + ")";
+        if (avisos > 0) d.Nota(Situacao.Ruim, "A controladora prevê falha deste disco" + onde + ". Troque o disco.");
+        if (estado == 0x01 || estado == 0x10 || estado == 0x11) d.Nota(Situacao.Ruim, "Disco fora do RAID por falha" + onde + ". Troque o disco.");
+        if (estado == 0x14 || estado == 0x20) d.Nota(Situacao.Atencao, "Disco em reconstrução ou cópia" + onde + ".");
+        if (d.Midia > 0) d.Nota(Situacao.Atencao, "Erros de mídia registrados pela controladora: " + d.Midia + onde + ".");
+        return d;
     }
 }
 
@@ -443,6 +662,8 @@ static class Interpretar
         else if (m.StartsWith("CT") || m.Contains("CRUCIAL") || m.Contains("MICRON")) id = 202;
         else if (m.Contains("KINGSTON")) id = 231;
         else if (m.Contains("INTEL") || m.Contains("SOLIDIGM")) id = 233;
+        // SK hynix de servidor (tambem os da Dell): modelos em que a base do smartmontools da o 245 como vida restante.
+        else if (System.Text.RegularExpressions.Regex.IsMatch(m, "^(HFS(480|960|1T9|3T8)G3(H2X069N|[2E]FEH-)|SK HYNIX SE5110)")) id = 245;
         else if (m.StartsWith("WDC WDS") || m.StartsWith("WD ") || m.Contains("SANDISK"))
         {
             // Mesma regra do CrystalDiskInfo: % usado no 2o byte; so a linha SDSSDP/SDSSDRC usa centesimos nos 2 primeiros.
@@ -716,7 +937,7 @@ static class Nomes
         {10,"Tentativas de partida"},{12,"Vezes que foi ligado"},{173,"Desgaste (média de apagamentos)"},{177,"Nivelamento de desgaste"},{184,"Erros fim a fim"},
         {187,"Erros não corrigidos relatados"},{188,"Comandos sem resposta"},{190,"Temperatura do ar"},{192,"Desligamentos bruscos"},{193,"Ciclos de carga"},
         {194,"Temperatura"},{196,"Eventos de realocação"},{197,"Setores pendentes"},{198,"Setores incorrigíveis"},{199,"Erros de comunicação (CRC)"},
-        {202,"Vida útil do SSD"},{230,"Desgaste da mídia"},{231,"Vida restante do SSD"},{232,"Reserva disponível"},{233,"Desgaste da mídia / gravação"},{241,"Total gravado"},{242,"Total lido"}};
+        {202,"Vida útil do SSD"},{230,"Desgaste da mídia"},{231,"Vida restante do SSD"},{232,"Reserva disponível"},{233,"Desgaste da mídia / gravação"},{241,"Total gravado"},{242,"Total lido"},{245,"Vida restante do SSD (conforme o modelo)"}};
     public static string De(int id) { return N.ContainsKey(id) ? N[id] : "Específico do fabricante"; }
 }
 
@@ -741,7 +962,7 @@ static class Saida
         foreach (var d in l)
         {
             b.Append("<section class=\"d\"><div class=\"topo\"><div><h2>" + H(d.Modelo == "" ? "Disco sem nome" : d.Modelo) + "</h2><div class=\"sub\" style=\"margin-bottom:0\">" +
-                H((d.Numero >= 0 ? "Disco " + d.Numero : "Disco dentro do RAID") + (d.Letras != "" ? " (" + d.Letras + ")" : "") + " · " + d.Bytes / 1000000000 + " GB · " + (d.Lido ? (d.Nvme ? "SSD NVMe" : d.Ssd ? "SSD" : "HD") + " · " : "") + "ligação " + d.Ligacao + " · série " + d.Serie) +
+                H((d.Numero >= 0 ? "Disco " + d.Numero : "Disco dentro do RAID" + (d.Baia >= 0 ? ", baia " + d.Baia : "")) + (d.Letras != "" ? " (" + d.Letras + ")" : "") + " · " + d.Bytes / 1000000000 + " GB · " + (d.Lido ? (d.Nvme ? "SSD NVMe" : d.Ssd ? "SSD" : "HD") + " · " : "") + "ligação " + d.Ligacao + " · série " + d.Serie) +
                 "</div></div><div class=\"s s" + (int)d.Sit + "\">" + Nome(d.Sit) + "</div></div><ul>");
             foreach (var m in d.Msg) b.Append("<li>" + H(m) + "</li>");
             b.Append("</ul>");
@@ -752,7 +973,7 @@ static class Saida
                 Campo(b, "Temperatura", V(d.Temp, " °C")); Campo(b, "Horas ligado", V(d.Horas, " h")); Campo(b, "Vezes que foi ligado", V(d.Ciclos, ""));
                 if (d.Ssd) Campo(b, "Vida útil restante", d.Vida < 0 && !d.Nvme ? "fabricante fora da tabela" : V(d.Vida, "%"));
                 if (d.Nvme) { Campo(b, "Erros de mídia", V(d.Midia, "")); Campo(b, "Blocos de reserva", V(d.Reserva, "%")); Campo(b, "Total gravado", V(d.GravadoGB, " GB")); Campo(b, "Desligamentos bruscos", V(d.Quedas, "")); }
-                else { Campo(b, "Setores realocados", V(d.Realoc, "")); Campo(b, "Setores pendentes", V(d.Pend, "")); Campo(b, "Setores incorrigíveis", V(d.Incor, "")); Campo(b, "Erros de comunicação", V(d.Crc, "")); }
+                else { Campo(b, "Setores realocados", V(d.Realoc, "")); Campo(b, "Setores pendentes", V(d.Pend, "")); Campo(b, "Setores incorrigíveis", V(d.Incor, "")); Campo(b, "Erros de comunicação", V(d.Crc, "")); if (d.Baia >= 0) Campo(b, "Erros de mídia (controladora)", V(d.Midia, "")); }
                 b.Append("</div>");
             }
             if (d.Atr.Count > 0)

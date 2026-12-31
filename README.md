@@ -119,9 +119,15 @@ Também apaga o `saude-disco.txt` que a própria máquina virtual gravou antes e
 Para ver essa tela: `/simular-virtual`.
 
 ## Caminhos de leitura
-NVMe; ATA direto; SMART do Windows; USB (SAT 16 e SAT 12); RAID pelo driver (CSMI, Intel RST).
+NVMe; ATA direto; SMART do Windows; USB (SAT 16 e SAT 12); RAID pelo driver (CSMI, Intel RST);
+RAID de servidor com chip MegaRAID (Dell PERC e similares).
 O relatório mostra em "Como foi lido" cada tentativa e o código de erro.
-Fora do alcance: RAID de servidor (Dell PERC, HP Smart Array), NVMe em adaptador USB e
+No MegaRAID/PERC cada disco físico sai com o número da baia, junto com os erros de mídia e o aviso de falha
+da controladora; o volume mostra o estado do RAID (degradado = Ruim). Disco SAS: só os dados da
+controladora, sem atributos SMART. Cada pedido tem limite de 10 segundos na controladora e de 15 no
+programa; sem resposta, nenhum outro é enviado e o relatório sai assim mesmo. Conferido em uma
+PERC H355 com SSD SATA. Com um disco físico só, o relatório avisa que não há espelhamento.
+Fora do alcance: HP Smart Array, NVMe em adaptador USB e
 NVMe atrás do Intel RST quando o driver não repassa a consulta.
 
 ## Integração
@@ -159,7 +165,7 @@ Um disco pode falhar sem dar sinal nenhum. Este programa não substitui o backup
 
 ## Créditos
 A vida útil dos SSD WD e SanDisk é interpretada com a mesma regra do
-[CrystalDiskInfo](https://github.com/hiyohiyo/CrystalDiskInfo). Este projeto não tem ligação com ele.
+[CrystalDiskInfo](https://github.com/hiyohiyo/CrystalDiskInfo), de onde vem também o protocolo do MegaRAID/PERC. Este projeto não tem ligação com ele.
 
 ## Licença
 [MIT](LICENSE)
